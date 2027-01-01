@@ -3,10 +3,12 @@
 #include "mod/Stats.h"
 
 #include "ll/api/Config.h"
+#include "ll/api/command/CommandHandle.h"
 #include "ll/api/command/CommandRegistrar.h"
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/world/ClientLevelTickEvent.h"
 #include "ll/api/mod/RegisterHelper.h"
+#include "mc/server/commands/CommandOrigin.h"
 #include "mc/server/commands/CommandOutput.h"
 #include "mc/server/commands/CommandPermissionLevel.h"
 
