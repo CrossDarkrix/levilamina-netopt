@@ -73,6 +73,9 @@ std::atomic<uint64_t> gUdpRecvDgrams{0};
 std::atomic<uint64_t> gUdpSentBytes{0};
 std::atomic<uint64_t> gUdpRecvBytes{0};
 std::atomic<bool> gShowOverlay{true};
+std::atomic<bool> gFontOk{false};
+std::atomic<uint64_t> gSubmitCount{0};
+void marker(const char* msg){ __android_log_print(ANDROID_LOG_INFO,kTag,"%s",msg); if(!gLogPath.empty()){ if(FILE* f=std::fopen(gLogPath.c_str(),"a")){ std::fprintf(f,"[marker] %s\n",msg); std::fclose(f);} } }
 constexpr const char* kModuleId = "netopt.udp_meter";
 
 bool isDatagram(int fd) {
@@ -361,13 +364,13 @@ void submitOverlay(uint64_t upRate, uint64_t downRate,
         DrawCommand c;
         c.type = DrawCommandType::Text;
         c.x = 16.0f; c.y = y; c.color = color; c.size = 28.0f;
-        c.text = str; c.fontId = "netopt.font";
+        c.text = str; c.fontId = gFontOk.load() ? "netopt.font" : "";
         return c;
     };
     DrawCommand bg;
     bg.type = DrawCommandType::RectFilled;
-    bg.x = 8.0f; bg.y = 8.0f; bg.w = 560.0f; bg.h = 112.0f;
-    bg.color = 0xAA000000u;
+    bg.x = 8.0f; bg.y = 8.0f; bg.w = 640.0f; bg.h = 128.0f;
+    bg.color = 0xFFFF00FFu; // diagnostic magenta: visible even if font/text fails
     std::vector<DrawCommand> cmds = {bg, text(16.0f, line1, 0xFFFFFFFFu),
                                      text(52.0f, line2, 0xFFB0E0FFu),
                                      text(88.0f, line3, 0xFFB0FFB0u)};
@@ -380,8 +383,10 @@ void overlayThread() {
         uint64_t up = gUdpSentBytes.load(), down = gUdpRecvBytes.load();
         uint64_t upD = gUdpSentDgrams.load(), downD = gUdpRecvDgrams.load();
         submitOverlay(up - prevUp, down - prevDown, upD - prevUpD, downD - prevDownD);
+        uint64_t sc = gSubmitCount.fetch_add(1)+1;
+        if (sc==1 || sc%40==0) { char m[160]; std::snprintf(m,sizeof(m),"submitOverlay #%llu show=%d font=%d up=%llu down=%llu",(unsigned long long)sc,gShowOverlay.load()?1:0,gFontOk.load()?1:0,(unsigned long long)up,(unsigned long long)down); marker(m); }
         prevUp = up; prevDown = down; prevUpD = upD; prevDownD = downD;
-        for (int i = 0; i < 10 && gThreadRun.load(std::memory_order_relaxed); ++i)
+        for (int i = 0; i < 3 && gThreadRun.load(std::memory_order_relaxed); ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     pl::modmenu::submitDrawCommands(kModuleId, {});
@@ -412,10 +417,11 @@ public:
         gLogPath = (dataDir / "netopt.log").string();
         __android_log_print(ANDROID_LOG_INFO, kTag,
                             "NetOptAndroid loaded, log=%s", gLogPath.c_str());
+        marker("load v0.2.1");
         return true;
     }
 
-    bool enable() {
+    bool enable(pl::mod::ModContext& context) {
         int ok = 0;
         for (auto& h : gHooks) {
             h.target = dlsym(RTLD_DEFAULT, h.name);
@@ -441,16 +447,18 @@ public:
         }
         gEnabled.store(true);
         gThreadRun.store(true);
-        registerOverlayFont();
+        gFontOk.store(registerOverlayFont());
         bool menuOk = pl::modmenu::ModuleBuilder(kModuleId, "NetOpt UDP Meter")
+                          .modId(context.id())
                           .description("UDP up/down rate overlay (Phase 1 measurement)")
                           .defaultEnabled(true)
                           .onToggle([](std::string_view, bool enabled) {
-                              gShowOverlay.store(enabled);
+                              gShowOverlay.store(enabled); marker(enabled?"onToggle ON":"onToggle OFF");
                           })
                           .registerModule();
-        __android_log_print(ANDROID_LOG_INFO, kTag, "modmenu register: %d",
-                            menuOk ? 1 : 0);
+        pl::modmenu::setModuleEnabled(kModuleId, true);
+        gShowOverlay.store(true);
+        { char m[256]; std::snprintf(m,sizeof(m),"enable: modId=%s register=%d font=%d hooks=%d",context.id().c_str(),menuOk?1:0,gFontOk.load()?1:0,ok); marker(m); }
         std::thread(reporterThread).detach();
         std::thread(overlayThread).detach();
         __android_log_print(ANDROID_LOG_INFO, kTag,
