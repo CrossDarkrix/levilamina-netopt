@@ -1,0 +1,362 @@
+// NetOpt Android Phase 1: transport-layer measurement only.
+//
+// Why transport layer: on Android there is no LeviLamina typed packet API,
+// and libminecraftpe.so is stripped, so packet-type hooks would need
+// version-specific signature RE. The UDP datagram layer (libc
+// sendto/recvfrom/sendmsg/recvmsg/send/recv, inline-hooked via the
+// Preloader SDK) is version-independent and measures exactly what
+// Realms traffic costs on the wire: datagram count, bytes, size
+// distribution, peer ports, first-byte distribution. Payloads are
+// encrypted (RakNet/NetherNet), so packet types are NOT visible here;
+// that remains a Phase 1.5 signature task. No protocol change, no
+// delaying/dropping: every hook counts and calls the original.
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+
+#include <android/log.h>
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <pl/Mod.hpp>
+#include <pl/memory/Hook.hpp>
+
+#include "../../src/mod/Stats.h"
+
+namespace {
+
+constexpr const char* kTag = "NetOptAndroid";
+constexpr int kLogIntervalSec = 10;
+
+std::atomic<bool> gEnabled{false};
+std::atomic<bool> gThreadRun{false};
+std::string gLogPath;
+
+// Size buckets recorded through the shared Stats core (id = bucket).
+// 0:<64 1:64-127 2:128-255 3:256-511 4:512-1023 5:1024-1279
+// 6:1280-1499 7:>=1500
+const char* kBucketNames[8] = {"<64B",     "64-127B",  "128-255B", "256-511B",
+                               "512-1023B", "1024-1279B", "1280-1499B", ">=1500B"};
+
+int bucketOf(size_t n) {
+    if (n < 64) return 0;
+    if (n < 128) return 1;
+    if (n < 256) return 2;
+    if (n < 512) return 3;
+    if (n < 1024) return 4;
+    if (n < 1280) return 5;
+    if (n < 1500) return 6;
+    return 7;
+}
+
+// Per-peer-port and first-byte counters (UDP only).
+std::array<std::atomic<uint64_t>, 65536> gPortSentBytes;
+std::array<std::atomic<uint64_t>, 65536> gPortRecvBytes;
+std::array<std::atomic<uint64_t>, 256> gFirstByteSent;
+std::array<std::atomic<uint64_t>, 256> gFirstByteRecv;
+std::atomic<uint64_t> gTcpSentBytes{0};
+std::atomic<uint64_t> gTcpRecvBytes{0};
+std::atomic<uint64_t> gUdpSentDgrams{0};
+std::atomic<uint64_t> gUdpRecvDgrams{0};
+
+bool isDatagram(int fd) {
+    int type = 0;
+    socklen_t len = sizeof(type);
+    if (::getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) != 0) return false;
+    return (type & SOCK_DGRAM) != 0;
+}
+
+uint16_t peerPort(const struct sockaddr* addr, socklen_t len) {
+    if (!addr || len < static_cast<socklen_t>(sizeof(sa_family_t))) return 0;
+    if (addr->sa_family == AF_INET && len >= static_cast<socklen_t>(sizeof(sockaddr_in))) {
+        return ntohs(reinterpret_cast<const sockaddr_in*>(addr)->sin_port);
+    }
+    if (addr->sa_family == AF_INET6 && len >= static_cast<socklen_t>(sizeof(sockaddr_in6))) {
+        return ntohs(reinterpret_cast<const sockaddr_in6*>(addr)->sin6_port);
+    }
+    return 0;
+}
+
+void record(bool sent, int fd, const void* buf, ssize_t n,
+            const struct sockaddr* addr, socklen_t addrLen) {
+    if (!gEnabled.load(std::memory_order_relaxed) || n <= 0) return;
+    if (!isDatagram(fd)) {
+        (sent ? gTcpSentBytes : gTcpRecvBytes)
+            .fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+        return;
+    }
+    auto& stats = netopt::Stats::getInstance();
+    int bucket = bucketOf(static_cast<size_t>(n));
+    if (sent) {
+        stats.onSend(bucket, kBucketNames[bucket], static_cast<uint64_t>(n));
+        gUdpSentDgrams.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        stats.onRecv(bucket, kBucketNames[bucket], static_cast<uint64_t>(n));
+        gUdpRecvDgrams.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (buf) {
+        auto first = static_cast<const uint8_t*>(buf)[0];
+        (sent ? gFirstByteSent : gFirstByteRecv)[first].fetch_add(
+            1, std::memory_order_relaxed);
+    }
+    uint16_t port = peerPort(addr, addrLen);
+    if (port != 0) {
+        (sent ? gPortSentBytes : gPortRecvBytes)[port].fetch_add(
+            static_cast<uint64_t>(n), std::memory_order_relaxed);
+    }
+}
+
+// ---- originals + detours ----
+using SendToFn = ssize_t (*)(int, const void*, size_t, int,
+                             const struct sockaddr*, socklen_t);
+using RecvFromFn = ssize_t (*)(int, void*, size_t, int, struct sockaddr*,
+                               socklen_t*);
+using SendMsgFn = ssize_t (*)(int, const struct msghdr*, int);
+using RecvMsgFn = ssize_t (*)(int, struct msghdr*, int);
+using SendFn = ssize_t (*)(int, const void*, size_t, int);
+using RecvFn = ssize_t (*)(int, void*, size_t, int);
+
+SendToFn gOrigSendTo = nullptr;
+RecvFromFn gOrigRecvFrom = nullptr;
+SendMsgFn gOrigSendMsg = nullptr;
+RecvMsgFn gOrigRecvMsg = nullptr;
+SendFn gOrigSend = nullptr;
+RecvFn gOrigRecv = nullptr;
+
+ssize_t detourSendTo(int fd, const void* buf, size_t len, int flags,
+                     const struct sockaddr* addr, socklen_t addrLen) {
+    ssize_t n = gOrigSendTo(fd, buf, len, flags, addr, addrLen);
+    record(true, fd, buf, n, addr, addrLen);
+    return n;
+}
+ssize_t detourRecvFrom(int fd, void* buf, size_t len, int flags,
+                       struct sockaddr* addr, socklen_t* addrLen) {
+    ssize_t n = gOrigRecvFrom(fd, buf, len, flags, addr, addrLen);
+    record(false, fd, buf, n, addr, addrLen ? *addrLen : 0);
+    return n;
+}
+size_t msgBytes(const struct msghdr* msg, ssize_t n) {
+    (void)msg;
+    return n > 0 ? static_cast<size_t>(n) : 0;
+}
+const void* msgFirstBuf(const struct msghdr* msg) {
+    if (!msg || msg->msg_iovlen <= 0 || !msg->msg_iov) return nullptr;
+    return msg->msg_iov[0].iov_base;
+}
+ssize_t detourSendMsg(int fd, const struct msghdr* msg, int flags) {
+    ssize_t n = gOrigSendMsg(fd, msg, flags);
+    record(true, fd, msgFirstBuf(msg), n,
+           msg ? static_cast<const struct sockaddr*>(msg->msg_name) : nullptr,
+           msg ? msg->msg_namelen : 0);
+    return n;
+}
+ssize_t detourRecvMsg(int fd, struct msghdr* msg, int flags) {
+    ssize_t n = gOrigRecvMsg(fd, msg, flags);
+    record(false, fd, msgFirstBuf(msg), n,
+           msg ? static_cast<const struct sockaddr*>(msg->msg_name) : nullptr,
+           msg ? msg->msg_namelen : 0);
+    return n;
+}
+ssize_t detourSend(int fd, const void* buf, size_t len, int flags) {
+    ssize_t n = gOrigSend(fd, buf, len, flags);
+    record(true, fd, buf, n, nullptr, 0);
+    return n;
+}
+ssize_t detourRecv(int fd, void* buf, size_t len, int flags) {
+    ssize_t n = gOrigRecv(fd, buf, len, flags);
+    record(false, fd, buf, n, nullptr, 0);
+    return n;
+}
+
+struct HookSpec {
+    const char* name;
+    void* detour;
+    void** original;
+    void* target = nullptr;
+    bool installed = false;
+};
+HookSpec gHooks[] = {
+    {"sendto", reinterpret_cast<void*>(&detourSendTo),
+     reinterpret_cast<void**>(&gOrigSendTo)},
+    {"recvfrom", reinterpret_cast<void*>(&detourRecvFrom),
+     reinterpret_cast<void**>(&gOrigRecvFrom)},
+    {"sendmsg", reinterpret_cast<void*>(&detourSendMsg),
+     reinterpret_cast<void**>(&gOrigSendMsg)},
+    {"recvmsg", reinterpret_cast<void*>(&detourRecvMsg),
+     reinterpret_cast<void**>(&gOrigRecvMsg)},
+    {"send", reinterpret_cast<void*>(&detourSend),
+     reinterpret_cast<void**>(&gOrigSend)},
+    {"recv", reinterpret_cast<void*>(&detourRecv),
+     reinterpret_cast<void**>(&gOrigRecv)},
+};
+
+std::string topPorts(const std::array<std::atomic<uint64_t>, 65536>& arr) {
+    // Simple top-5 scan; runs once per log interval.
+    uint64_t best[5] = {};
+    int bestPort[5] = {};
+    for (int p = 1; p < 65536; ++p) {
+        uint64_t v = arr[p].load(std::memory_order_relaxed);
+        if (v == 0) continue;
+        for (int i = 0; i < 5; ++i) {
+            if (v > best[i]) {
+                for (int j = 4; j > i; --j) {
+                    best[j] = best[j - 1];
+                    bestPort[j] = bestPort[j - 1];
+                }
+                best[i] = v;
+                bestPort[i] = p;
+                break;
+            }
+        }
+    }
+    std::string out;
+    char tmp[64];
+    for (int i = 0; i < 5 && best[i] > 0; ++i) {
+        std::snprintf(tmp, sizeof(tmp), " %d:%lluB", bestPort[i],
+                      static_cast<unsigned long long>(best[i]));
+        out += tmp;
+    }
+    return out.empty() ? " (none)" : out;
+}
+
+std::string topFirstBytes(const std::array<std::atomic<uint64_t>, 256>& arr) {
+    uint64_t best[5] = {};
+    int bestByte[5] = {};
+    for (int b = 0; b < 256; ++b) {
+        uint64_t v = arr[b].load(std::memory_order_relaxed);
+        if (v == 0) continue;
+        for (int i = 0; i < 5; ++i) {
+            if (v > best[i]) {
+                for (int j = 4; j > i; --j) {
+                    best[j] = best[j - 1];
+                    bestByte[j] = bestByte[j - 1];
+                }
+                best[i] = v;
+                bestByte[i] = b;
+                break;
+            }
+        }
+    }
+    std::string out;
+    char tmp[64];
+    for (int i = 0; i < 5 && best[i] > 0; ++i) {
+        std::snprintf(tmp, sizeof(tmp), " 0x%02x:%llu", bestByte[i],
+                      static_cast<unsigned long long>(best[i]));
+        out += tmp;
+    }
+    return out.empty() ? " (none)" : out;
+}
+
+void logReport() {
+    auto& stats = netopt::Stats::getInstance();
+    std::string report = stats.formatReport(8);
+    char head[256];
+    std::snprintf(head, sizeof(head),
+                  "[NetOpt] udp sent %llu dgrams, recv %llu dgrams, "
+                  "tcp sent %lluB recv %lluB (excluded)\n",
+                  static_cast<unsigned long long>(gUdpSentDgrams.load()),
+                  static_cast<unsigned long long>(gUdpRecvDgrams.load()),
+                  static_cast<unsigned long long>(gTcpSentBytes.load()),
+                  static_cast<unsigned long long>(gTcpRecvBytes.load()));
+    std::string ports = "[NetOpt] top peer ports sent:" + topPorts(gPortSentBytes) +
+                        " recv:" + topPorts(gPortRecvBytes) + "\n";
+    std::string first = "[NetOpt] top first-byte sent:" + topFirstBytes(gFirstByteSent) +
+                        " recv:" + topFirstBytes(gFirstByteRecv) + "\n";
+    std::string all = head + report + ports + first;
+    __android_log_print(ANDROID_LOG_INFO, kTag, "%s", all.c_str());
+    if (!gLogPath.empty()) {
+        if (FILE* f = std::fopen(gLogPath.c_str(), "a")) {
+            std::fwrite(all.data(), 1, all.size(), f);
+            std::fclose(f);
+        }
+    }
+}
+
+void reporterThread() {
+    while (gThreadRun.load(std::memory_order_relaxed)) {
+        for (int i = 0; i < kLogIntervalSec * 10 &&
+                        gThreadRun.load(std::memory_order_relaxed);
+             ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (gThreadRun.load(std::memory_order_relaxed)) logReport();
+    }
+}
+
+class NetOptAndroid {
+public:
+    static NetOptAndroid& instance() {
+        static NetOptAndroid mod;
+        return mod;
+    }
+
+    bool load(pl::mod::ModContext& context) {
+        auto dataDir = context.dataDir();
+        gLogPath = (dataDir / "netopt.log").string();
+        __android_log_print(ANDROID_LOG_INFO, kTag,
+                            "NetOptAndroid loaded, log=%s", gLogPath.c_str());
+        return true;
+    }
+
+    bool enable() {
+        int ok = 0;
+        for (auto& h : gHooks) {
+            h.target = dlsym(RTLD_DEFAULT, h.name);
+            if (!h.target) {
+                __android_log_print(ANDROID_LOG_WARN, kTag,
+                                    "dlsym %s failed, skipping", h.name);
+                continue;
+            }
+            int rc = pl::memory::hook(h.target, h.detour, h.original,
+                                      pl::memory::HookPriority::Normal);
+            h.installed = (rc == 0 && *h.original != nullptr);
+            if (h.installed) {
+                ++ok;
+            } else {
+                __android_log_print(ANDROID_LOG_WARN, kTag,
+                                    "hook %s failed rc=%d", h.name, rc);
+            }
+        }
+        if (ok == 0) {
+            __android_log_print(ANDROID_LOG_ERROR, kTag,
+                                "no hooks installed, measurement disabled");
+            return false;
+        }
+        gEnabled.store(true);
+        gThreadRun.store(true);
+        std::thread(reporterThread).detach();
+        __android_log_print(ANDROID_LOG_INFO, kTag,
+                            "NetOptAndroid enabled: %d/6 hooks, report every %ds",
+                            ok, kLogIntervalSec);
+        return true;
+    }
+
+    bool disable() {
+        gEnabled.store(false);
+        gThreadRun.store(false);
+        logReport();
+        for (auto& h : gHooks) {
+            if (h.installed && h.target) {
+                pl::memory::unhook(h.target, h.detour);
+                h.installed = false;
+            }
+        }
+        __android_log_print(ANDROID_LOG_INFO, kTag, "NetOptAndroid disabled");
+        return true;
+    }
+
+    bool unload() { return true; }
+};
+
+} // namespace
+
+PL_REGISTER_MOD(NetOptAndroid, NetOptAndroid::instance())
