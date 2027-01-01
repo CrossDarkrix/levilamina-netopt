@@ -371,7 +371,7 @@ void submitOverlay(uint64_t upRate, uint64_t downRate,
     DrawCommand bg;
     bg.type = DrawCommandType::RectFilled;
     bg.x = 8.0f; bg.y = 8.0f; bg.w = 640.0f; bg.h = 128.0f;
-    bg.color = 0xFFFF00FFu; // diagnostic magenta: visible even if font/text fails
+    bg.color = 0xB0101418u; // translucent dark (ARGB); light text stays readable
     std::vector<DrawCommand> cmds = {bg, text(16.0f, line1, 0xFFFFFFFFu),
                                      text(52.0f, line2, 0xFFB0E0FFu),
                                      text(88.0f, line3, 0xFFB0FFB0u)};
@@ -456,7 +456,7 @@ public:
         gLogPath = (dataDir / "netopt.log").string();
         __android_log_print(ANDROID_LOG_INFO, kTag,
                             "NetOptAndroid loaded, log=%s", gLogPath.c_str());
-        marker("load v0.2.2"); toastMarker(context.javaVm(), "NetOptAndroid v0.2.2 loaded");
+        marker("load v0.2.3"); toastMarker(context.javaVm(), "NetOptAndroid v0.2.3 loaded");
         return true;
     }
 

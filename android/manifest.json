@@ -3,7 +3,7 @@
   "name": "NetOptAndroid",
   "author": "CrossDarkrix",
   "description": "Phase 1 network measurement (UDP transport datagrams/bytes, measurement only, no protocol change) for Minecraft 1.26.71.1 ARM64.",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "entry": "libnetopt_android.so",
   "minecraft_versions": ["1.26.71.1"]
 }
