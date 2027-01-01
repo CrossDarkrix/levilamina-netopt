@@ -32,6 +32,7 @@
 #include <pl/Mod.hpp>
 #include <pl/ModMenu.hpp>
 #include <pl/memory/Hook.hpp>
+#include <jni.h>
 
 #include "../../src/mod/Stats.h"
 
@@ -403,6 +404,44 @@ void reporterThread() {
     }
 }
 
+
+// Visible load marker even if ModMenu/HUD fails: Android Toast via JNI.
+void toastMarker(JavaVM* vm, const char* msg) {
+    if (!vm) return;
+    std::thread([vm, text = std::string(msg)] {
+        JNIEnv* env = nullptr;
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return;
+        auto find = [&](const char* n){ jclass c = env->FindClass(n); if (env->ExceptionCheck()) env->ExceptionClear(); return c; };
+        jclass looperCls = find("android/os/Looper");
+        jclass toastCls = find("android/widget/Toast");
+        jclass atCls = find("android/app/ActivityThread");
+        if (looperCls && toastCls && atCls) {
+            jmethodID prepare = env->GetStaticMethodID(looperCls, "prepare", "()V");
+            jmethodID loop = env->GetStaticMethodID(looperCls, "loop", "()V");
+            jmethodID curApp = env->GetStaticMethodID(atCls, "currentApplication", "()Landroid/app/Application;");
+            jmethodID makeText = env->GetStaticMethodID(toastCls, "makeText", "(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;");
+            jmethodID show = env->GetMethodID(toastCls, "show", "()V");
+            if (prepare && curApp && makeText && show) {
+                env->CallStaticVoidMethod(looperCls, prepare);
+                jobject app = env->CallStaticObjectMethod(atCls, curApp);
+                jstring jmsg = env->NewStringUTF(text.c_str());
+                if (app && jmsg) {
+                    jobject toast = env->CallStaticObjectMethod(toastCls, makeText, app, jmsg, 1);
+                    if (toast) env->CallVoidMethod(toast, show);
+                }
+                if (env->ExceptionCheck()) env->ExceptionClear();
+                if (loop) {
+                    // Pump briefly so the toast actually displays, then quit via timeout thread is complex;
+                    // loop() blocks this detached thread only.
+                    env->CallStaticVoidMethod(looperCls, loop);
+                }
+            }
+        }
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        vm->DetachCurrentThread();
+    }).detach();
+}
+
 class NetOptAndroid {
 public:
     static NetOptAndroid& instance() {
@@ -417,7 +456,7 @@ public:
         gLogPath = (dataDir / "netopt.log").string();
         __android_log_print(ANDROID_LOG_INFO, kTag,
                             "NetOptAndroid loaded, log=%s", gLogPath.c_str());
-        marker("load v0.2.1");
+        marker("load v0.2.2"); toastMarker(context.javaVm(), "NetOptAndroid v0.2.2 loaded");
         return true;
     }
 
