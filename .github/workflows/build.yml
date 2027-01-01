@@ -1,0 +1,48 @@
+# NetOptClient (client) build on GitHub Actions.
+# Adapted from LiteLDev/levilamina-mod-template .github/workflows/build.yml
+# (checked 2027-01-01, template commit 82f3e2a), narrowed to client only.
+# windows-latest already provides MSVC / Windows SDK, so no local
+# Visual Studio install is needed; LLVM 22 provides clang-cl.
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      # fetch-depth: 0 so tags are available; levibuildscript's modpacker
+      # reads the version from the git tag (without it, version is 0.0.0).
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: xmake-io/github-action-setup-xmake@v1
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/AppData/Local/.xmake
+          key: xmake-${{ hashFiles('xmake.lua') }}
+          restore-keys: |
+            xmake-
+
+      - name: Setup LLVM
+        uses: ZhongRuoyu/setup-llvm@v0
+        with:
+          llvm-version: 22
+
+      - run: |
+          xmake repo -u
+
+      - run: |
+          xmake f -a x64 -m release -p windows -v --target_type=client -y
+
+      - run: |
+          xmake -v -y
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ github.event.repository.name }}-${{ github.sha }}-client-windows-x64
+          path: |
+            bin/
