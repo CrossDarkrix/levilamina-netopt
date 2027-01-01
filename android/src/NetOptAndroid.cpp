@@ -18,6 +18,8 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <vector>
+#include <filesystem>
 
 #include <android/log.h>
 #include <arpa/inet.h>
@@ -28,6 +30,7 @@
 #include <unistd.h>
 
 #include <pl/Mod.hpp>
+#include <pl/ModMenu.hpp>
 #include <pl/memory/Hook.hpp>
 
 #include "../../src/mod/Stats.h"
@@ -67,6 +70,10 @@ std::atomic<uint64_t> gTcpSentBytes{0};
 std::atomic<uint64_t> gTcpRecvBytes{0};
 std::atomic<uint64_t> gUdpSentDgrams{0};
 std::atomic<uint64_t> gUdpRecvDgrams{0};
+std::atomic<uint64_t> gUdpSentBytes{0};
+std::atomic<uint64_t> gUdpRecvBytes{0};
+std::atomic<bool> gShowOverlay{true};
+constexpr const char* kModuleId = "netopt.udp_meter";
 
 bool isDatagram(int fd) {
     int type = 0;
@@ -99,9 +106,11 @@ void record(bool sent, int fd, const void* buf, ssize_t n,
     if (sent) {
         stats.onSend(bucket, kBucketNames[bucket], static_cast<uint64_t>(n));
         gUdpSentDgrams.fetch_add(1, std::memory_order_relaxed);
+        gUdpSentBytes.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
     } else {
         stats.onRecv(bucket, kBucketNames[bucket], static_cast<uint64_t>(n));
         gUdpRecvDgrams.fetch_add(1, std::memory_order_relaxed);
+        gUdpRecvBytes.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
     }
     if (buf) {
         auto first = static_cast<const uint8_t*>(buf)[0];
@@ -281,6 +290,103 @@ void logReport() {
     }
 }
 
+
+// ---- HUD overlay (Mod Menu API) ----
+std::string fmtRate(uint64_t bytesPerSec) {
+    char tmp[64];
+    if (bytesPerSec >= 1024 * 1024)
+        std::snprintf(tmp, sizeof(tmp), "%.2f MB/s", bytesPerSec / 1048576.0);
+    else if (bytesPerSec >= 1024)
+        std::snprintf(tmp, sizeof(tmp), "%.1f KB/s", bytesPerSec / 1024.0);
+    else
+        std::snprintf(tmp, sizeof(tmp), "%llu B/s",
+                      static_cast<unsigned long long>(bytesPerSec));
+    return tmp;
+}
+std::string fmtTotal(uint64_t bytes) {
+    char tmp[64];
+    if (bytes >= 1024 * 1024)
+        std::snprintf(tmp, sizeof(tmp), "%.2f MB", bytes / 1048576.0);
+    else if (bytes >= 1024)
+        std::snprintf(tmp, sizeof(tmp), "%.1f KB", bytes / 1024.0);
+    else
+        std::snprintf(tmp, sizeof(tmp), "%llu B",
+                      static_cast<unsigned long long>(bytes));
+    return tmp;
+}
+
+bool registerOverlayFont() {
+    // Use a system font at runtime; no font file bundled.
+    const char* paths[] = {"/system/fonts/Roboto-Regular.ttf",
+                           "/system/fonts/DroidSans.ttf",
+                           "/system/fonts/NotoSans-Regular.ttf",
+                           "/system/fonts/RobotoStatic-Regular.ttf"};
+    for (const char* path : paths) {
+        FILE* f = std::fopen(path, "rb");
+        if (!f) continue;
+        std::fseek(f, 0, SEEK_END);
+        long size = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        if (size <= 0) { std::fclose(f); continue; }
+        std::vector<unsigned char> data(static_cast<size_t>(size));
+        size_t got = std::fread(data.data(), 1, data.size(), f);
+        std::fclose(f);
+        if (got != data.size()) continue;
+        if (pl::modmenu::registerFont("netopt.font", data)) {
+            __android_log_print(ANDROID_LOG_INFO, kTag, "overlay font: %s", path);
+            return true;
+        }
+    }
+    __android_log_print(ANDROID_LOG_WARN, kTag, "overlay font registration failed");
+    return false;
+}
+
+void submitOverlay(uint64_t upRate, uint64_t downRate,
+                   uint64_t upDgramsRate, uint64_t downDgramsRate) {
+    using namespace pl::modmenu;
+    if (!gShowOverlay.load(std::memory_order_relaxed)) {
+        submitDrawCommands(kModuleId, {});
+        return;
+    }
+    char line1[128], line2[128], line3[128];
+    std::snprintf(line1, sizeof(line1), "NetOpt  UP %s  DOWN %s",
+                  fmtRate(upRate).c_str(), fmtRate(downRate).c_str());
+    std::snprintf(line2, sizeof(line2), "dgrams/s  up %llu  down %llu",
+                  static_cast<unsigned long long>(upDgramsRate),
+                  static_cast<unsigned long long>(downDgramsRate));
+    std::snprintf(line3, sizeof(line3), "total  up %s  down %s",
+                  fmtTotal(gUdpSentBytes.load()).c_str(),
+                  fmtTotal(gUdpRecvBytes.load()).c_str());
+    auto text = [](float y, const char* str, uint32_t color) {
+        DrawCommand c;
+        c.type = DrawCommandType::Text;
+        c.x = 16.0f; c.y = y; c.color = color; c.size = 28.0f;
+        c.text = str; c.fontId = "netopt.font";
+        return c;
+    };
+    DrawCommand bg;
+    bg.type = DrawCommandType::RectFilled;
+    bg.x = 8.0f; bg.y = 8.0f; bg.w = 560.0f; bg.h = 112.0f;
+    bg.color = 0xAA000000u;
+    std::vector<DrawCommand> cmds = {bg, text(16.0f, line1, 0xFFFFFFFFu),
+                                     text(52.0f, line2, 0xFFB0E0FFu),
+                                     text(88.0f, line3, 0xFFB0FFB0u)};
+    submitDrawCommands(kModuleId, cmds);
+}
+
+void overlayThread() {
+    uint64_t prevUp = 0, prevDown = 0, prevUpD = 0, prevDownD = 0;
+    while (gThreadRun.load(std::memory_order_relaxed)) {
+        uint64_t up = gUdpSentBytes.load(), down = gUdpRecvBytes.load();
+        uint64_t upD = gUdpSentDgrams.load(), downD = gUdpRecvDgrams.load();
+        submitOverlay(up - prevUp, down - prevDown, upD - prevUpD, downD - prevDownD);
+        prevUp = up; prevDown = down; prevUpD = upD; prevDownD = downD;
+        for (int i = 0; i < 10 && gThreadRun.load(std::memory_order_relaxed); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    pl::modmenu::submitDrawCommands(kModuleId, {});
+}
+
 void reporterThread() {
     while (gThreadRun.load(std::memory_order_relaxed)) {
         for (int i = 0; i < kLogIntervalSec * 10 &&
@@ -301,6 +407,8 @@ public:
 
     bool load(pl::mod::ModContext& context) {
         auto dataDir = context.dataDir();
+        std::error_code ec;
+        std::filesystem::create_directories(dataDir, ec);
         gLogPath = (dataDir / "netopt.log").string();
         __android_log_print(ANDROID_LOG_INFO, kTag,
                             "NetOptAndroid loaded, log=%s", gLogPath.c_str());
@@ -333,7 +441,18 @@ public:
         }
         gEnabled.store(true);
         gThreadRun.store(true);
+        registerOverlayFont();
+        bool menuOk = pl::modmenu::ModuleBuilder(kModuleId, "NetOpt UDP Meter")
+                          .description("UDP up/down rate overlay (Phase 1 measurement)")
+                          .defaultEnabled(true)
+                          .onToggle([](std::string_view, bool enabled) {
+                              gShowOverlay.store(enabled);
+                          })
+                          .registerModule();
+        __android_log_print(ANDROID_LOG_INFO, kTag, "modmenu register: %d",
+                            menuOk ? 1 : 0);
         std::thread(reporterThread).detach();
+        std::thread(overlayThread).detach();
         __android_log_print(ANDROID_LOG_INFO, kTag,
                             "NetOptAndroid enabled: %d/6 hooks, report every %ds",
                             ok, kLogIntervalSec);
@@ -343,6 +462,8 @@ public:
     bool disable() {
         gEnabled.store(false);
         gThreadRun.store(false);
+        pl::modmenu::submitDrawCommands(kModuleId, {});
+        pl::modmenu::unregisterModule(kModuleId);
         logReport();
         for (auto& h : gHooks) {
             if (h.installed && h.target) {
