@@ -18,6 +18,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <mutex>
 #include <vector>
 #include <filesystem>
 
@@ -34,7 +35,7 @@
 #include <pl/memory/Hook.hpp>
 #include <jni.h>
 
-#include "../../src/mod/Stats.h"
+// v0.2.4: Stats core removed from hot path (std::string name race under burst).
 
 namespace {
 
@@ -73,10 +74,17 @@ std::atomic<uint64_t> gUdpSentDgrams{0};
 std::atomic<uint64_t> gUdpRecvDgrams{0};
 std::atomic<uint64_t> gUdpSentBytes{0};
 std::atomic<uint64_t> gUdpRecvBytes{0};
+std::array<std::atomic<uint64_t>,8> gBucketSentCount{};
+std::array<std::atomic<uint64_t>,8> gBucketSentBytes{};
+std::array<std::atomic<uint64_t>,8> gBucketRecvCount{};
+std::array<std::atomic<uint64_t>,8> gBucketRecvBytes{};
+std::atomic<bool> gHooksInstalled{false};
+std::atomic<bool> gToastShown{false};
+std::mutex gLogMutex;
 std::atomic<bool> gShowOverlay{true};
 std::atomic<bool> gFontOk{false};
 std::atomic<uint64_t> gSubmitCount{0};
-void marker(const char* msg){ __android_log_print(ANDROID_LOG_INFO,kTag,"%s",msg); if(!gLogPath.empty()){ if(FILE* f=std::fopen(gLogPath.c_str(),"a")){ std::fprintf(f,"[marker] %s\n",msg); std::fclose(f);} } }
+void marker(const char* msg){ __android_log_print(ANDROID_LOG_INFO,kTag,"%s",msg); std::lock_guard<std::mutex> lk(gLogMutex); if(!gLogPath.empty()){ if(FILE* f=std::fopen(gLogPath.c_str(),"a")){ std::fprintf(f,"[marker] %s\n",msg); std::fclose(f);} } }
 constexpr const char* kModuleId = "netopt.udp_meter";
 
 bool isDatagram(int fd) {
@@ -105,14 +113,16 @@ void record(bool sent, int fd, const void* buf, ssize_t n,
             .fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
         return;
     }
-    auto& stats = netopt::Stats::getInstance();
+    // Hot path: atomics only. No allocation, no std::string, no file I/O.
     int bucket = bucketOf(static_cast<size_t>(n));
     if (sent) {
-        stats.onSend(bucket, kBucketNames[bucket], static_cast<uint64_t>(n));
+        gBucketSentCount[bucket].fetch_add(1, std::memory_order_relaxed);
+        gBucketSentBytes[bucket].fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
         gUdpSentDgrams.fetch_add(1, std::memory_order_relaxed);
         gUdpSentBytes.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
     } else {
-        stats.onRecv(bucket, kBucketNames[bucket], static_cast<uint64_t>(n));
+        gBucketRecvCount[bucket].fetch_add(1, std::memory_order_relaxed);
+        gBucketRecvBytes[bucket].fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
         gUdpRecvDgrams.fetch_add(1, std::memory_order_relaxed);
         gUdpRecvBytes.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
     }
@@ -162,7 +172,7 @@ size_t msgBytes(const struct msghdr* msg, ssize_t n) {
     return n > 0 ? static_cast<size_t>(n) : 0;
 }
 const void* msgFirstBuf(const struct msghdr* msg) {
-    if (!msg || msg->msg_iovlen <= 0 || !msg->msg_iov) return nullptr;
+    if (!msg || msg->msg_iovlen <= 0 || !msg->msg_iov || msg->msg_iov[0].iov_len == 0) return nullptr;
     return msg->msg_iov[0].iov_base;
 }
 ssize_t detourSendMsg(int fd, const struct msghdr* msg, int flags) {
@@ -270,8 +280,17 @@ std::string topFirstBytes(const std::array<std::atomic<uint64_t>, 256>& arr) {
 }
 
 void logReport() {
-    auto& stats = netopt::Stats::getInstance();
-    std::string report = stats.formatReport(8);
+    std::string report;
+    for (int i = 0; i < 8; ++i) {
+        char b[160];
+        std::snprintf(b, sizeof(b), "  bucket %s sent %llu/%lluB recv %llu/%lluB\n",
+            kBucketNames[i],
+            (unsigned long long)gBucketSentCount[i].load(std::memory_order_relaxed),
+            (unsigned long long)gBucketSentBytes[i].load(std::memory_order_relaxed),
+            (unsigned long long)gBucketRecvCount[i].load(std::memory_order_relaxed),
+            (unsigned long long)gBucketRecvBytes[i].load(std::memory_order_relaxed));
+        report += b;
+    }
     char head[256];
     std::snprintf(head, sizeof(head),
                   "[NetOpt] udp sent %llu dgrams, recv %llu dgrams, "
@@ -286,12 +305,13 @@ void logReport() {
                         " recv:" + topFirstBytes(gFirstByteRecv) + "\n";
     std::string all = head + report + ports + first;
     __android_log_print(ANDROID_LOG_INFO, kTag, "%s", all.c_str());
+    { std::lock_guard<std::mutex> lk(gLogMutex);
     if (!gLogPath.empty()) {
         if (FILE* f = std::fopen(gLogPath.c_str(), "a")) {
             std::fwrite(all.data(), 1, all.size(), f);
             std::fclose(f);
         }
-    }
+    } }
 }
 
 
@@ -385,9 +405,9 @@ void overlayThread() {
         uint64_t upD = gUdpSentDgrams.load(), downD = gUdpRecvDgrams.load();
         submitOverlay(up - prevUp, down - prevDown, upD - prevUpD, downD - prevDownD);
         uint64_t sc = gSubmitCount.fetch_add(1)+1;
-        if (sc==1 || sc%40==0) { char m[160]; std::snprintf(m,sizeof(m),"submitOverlay #%llu show=%d font=%d up=%llu down=%llu",(unsigned long long)sc,gShowOverlay.load()?1:0,gFontOk.load()?1:0,(unsigned long long)up,(unsigned long long)down); marker(m); }
+        if (sc==1) { char m[160]; std::snprintf(m,sizeof(m),"submitOverlay #%llu show=%d font=%d up=%llu down=%llu",(unsigned long long)sc,gShowOverlay.load()?1:0,gFontOk.load()?1:0,(unsigned long long)up,(unsigned long long)down); marker(m); }
         prevUp = up; prevDown = down; prevUpD = upD; prevDownD = downD;
-        for (int i = 0; i < 3 && gThreadRun.load(std::memory_order_relaxed); ++i)
+        for (int i = 0; i < 10 && gThreadRun.load(std::memory_order_relaxed); ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     pl::modmenu::submitDrawCommands(kModuleId, {});
@@ -456,11 +476,15 @@ public:
         gLogPath = (dataDir / "netopt.log").string();
         __android_log_print(ANDROID_LOG_INFO, kTag,
                             "NetOptAndroid loaded, log=%s", gLogPath.c_str());
-        marker("load v0.2.3"); toastMarker(context.javaVm(), "NetOptAndroid v0.2.3 loaded");
+        marker("load v0.2.4"); if (!gToastShown.exchange(true)) toastMarker(context.javaVm(), "NetOptAndroid v0.2.4 loaded");
         return true;
     }
 
     bool enable(pl::mod::ModContext& context) {
+        // Re-enable without disable would double-hook: original would point
+        // at our own detour -> infinite recursion / stack overflow on the
+        // next packet burst (e.g. re-entering Realms).
+        if (gHooksInstalled.exchange(true)) { marker("enable: already enabled, skipping re-hook"); return true; }
         int ok = 0;
         for (auto& h : gHooks) {
             h.target = dlsym(RTLD_DEFAULT, h.name);
@@ -480,6 +504,7 @@ public:
             }
         }
         if (ok == 0) {
+            gHooksInstalled.store(false);
             __android_log_print(ANDROID_LOG_ERROR, kTag,
                                 "no hooks installed, measurement disabled");
             return false;
@@ -507,6 +532,7 @@ public:
     }
 
     bool disable() {
+        if (!gHooksInstalled.exchange(false)) return true;
         gEnabled.store(false);
         gThreadRun.store(false);
         pl::modmenu::submitDrawCommands(kModuleId, {});

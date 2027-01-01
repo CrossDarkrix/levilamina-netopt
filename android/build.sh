@@ -20,7 +20,7 @@ mkdir -p dist/netopt-android dist/stub
   -fvisibility=hidden -fvisibility-inlines-hidden \
   -stdlib=libc++ -static-libstdc++ -shared \
   -I third_party -I src -I ../src \
-  src/NetOptAndroid.cpp ../src/mod/Stats.cpp \
+  src/NetOptAndroid.cpp \
   -L dist/stub -lpreloader -llog -ldl \
   -Wl,-z,max-page-size=16384 -Wl,--no-undefined \
   -o dist/netopt-android/libnetopt_android.so
